@@ -2518,7 +2518,7 @@ table.cq-tabela td.cq-tabela-cel-sel, table.cq-tabela th.cq-tabela-cel-sel{box-s
     <div class="modal-body">
     <div class="modal-header-row">
       <h2 id="modal-title">Novo Processo</h2>
-      <button class="btn-modal-close" onclick="closeModal()" title="Fechar">✕</button>
+      <button class="btn-modal-close" tabindex="-1" onclick="closeModal()" title="Fechar">✕</button>
     </div>
     <input type="hidden" id="edit-id">
 
@@ -2568,7 +2568,7 @@ table.cq-tabela td.cq-tabela-cel-sel, table.cq-tabela th.cq-tabela-cel-sel{box-s
             <span style="width:24px"></span>
           </div>
           <div id="servidores-cnt" class="scrollable-list"></div>
-          <button type="button" class="btn-add-mini" onclick="addServidor()">＋ Servidor</button>
+          <button type="button" class="btn-add-mini" onclick="addServidor();focoUltimaLinha('servidores-cnt')">＋ Servidor</button>
         </div>
       </div>
 
@@ -2578,7 +2578,7 @@ table.cq-tabela td.cq-tabela-cel-sel, table.cq-tabela th.cq-tabela-cel-sel{box-s
           <div class="mini-section-title">📅 Datas de Envio</div>
           <div id="datas-cnt" class="scrollable-list"></div>
           <input type="hidden" id="f-data" value="">
-          <button type="button" class="btn-add-mini" onclick="addData()">＋ Data</button>
+          <button type="button" class="btn-add-mini" onclick="addData();focoUltimaLinha('datas-cnt')">＋ Data</button>
         </div>
 
         <div class="mini-section" style="margin-top:10px">
@@ -2589,7 +2589,7 @@ table.cq-tabela td.cq-tabela-cel-sel, table.cq-tabela th.cq-tabela-cel-sel{box-s
             <span style="width:24px"></span>
           </div>
           <div id="apensos-cnt" class="scrollable-list"></div>
-          <button class="btn-add-mini" onclick="addAp()">＋ Vincular</button>
+          <button class="btn-add-mini" onclick="addAp();focoUltimaLinha('apensos-cnt')">＋ Vincular</button>
         </div>
       </div>
     </div><!-- /modal-cols -->
@@ -14965,6 +14965,7 @@ function updateStats() {
 // ════════════════════════════════════════
 function openModal(id) {
   document.getElementById('modal-overlay').classList.add('active');
+  setTimeout(() => { const f = document.getElementById('f-proc'); if (f) f.focus(); }, 50);
   if (id!==undefined) {
     const r=allData.find(x=>x.id===id); if(!r) return;
     document.getElementById('modal-title').textContent='Editar Processo';
@@ -15049,7 +15050,7 @@ function addAp(num='',ano='') {
   const d=document.createElement('div'); d.className='apenso-row';
   d.innerHTML='<input class="ap-num" type="text" placeholder="Nº processo" value="'+esc(num)+'" style="flex:2">'+
     '<input class="ap-ano" type="text" placeholder="Ano" value="'+esc(ano)+'" maxlength="4" style="flex:1">'+
-    '<button class="btn-rem-ap" onclick="this.parentElement.remove()" title="Remover">×</button>';
+    '<button class="btn-rem-ap" tabindex="-1" onclick="this.parentElement.remove()" title="Remover">×</button>';
   c.appendChild(d);
 }
 function editRecord(id){openModal(id);}
@@ -15684,7 +15685,7 @@ function addData(val) {
   d.className = 'apenso-row';
   const inputVal = val || '';
   d.innerHTML = '<input class="data-item" type="date" value="' + inputVal + '" style="flex:1;min-width:0">' +
-    '<button class="btn-rem-ap" onclick="this.parentElement.remove();syncDatasHidden()" title="Remover data" style="flex-shrink:0">×</button>';
+    '<button class="btn-rem-ap" tabindex="-1" onclick="this.parentElement.remove();syncDatasHidden()" title="Remover data" style="flex-shrink:0">×</button>';
   d.querySelector('input').addEventListener('change', syncDatasHidden);
   c.appendChild(d);
   syncDatasHidden();
@@ -15709,8 +15710,14 @@ function addServidor(nome, mtr) {
   d.className = 'apenso-row';
   d.innerHTML = '<input class="srv-nome" type="text" placeholder="Nome do servidor" value="' + esc(nome||'') + '" style="flex:2;min-width:0" oninput="applyTitleCase(this)">' +
     '<input class="srv-mtr" type="text" placeholder="00000-0" maxlength="7" value="' + esc(mtr||'') + '" style="flex:1;min-width:0;max-width:90px" oninput="applyMtrMask(this)">' +
-    '<button class="btn-rem-ap" onclick="this.parentElement.remove()" title="Remover" style="flex-shrink:0">×</button>';
+    '<button class="btn-rem-ap" tabindex="-1" onclick="this.parentElement.remove()" title="Remover" style="flex-shrink:0">×</button>';
   c.appendChild(d);
+}
+function focoUltimaLinha(contId) {
+  const c = document.getElementById(contId);
+  if (!c || !c.lastElementChild) return;
+  const el = c.lastElementChild.querySelector('input');
+  if (el) el.focus();
 }
 function getServidoresFromModal() {
   const result = [];
@@ -15728,18 +15735,22 @@ document.addEventListener('keydown',e=>{
     closeModal();closeDelModal();closeRel();
     document.getElementById('exit-overlay').classList.remove('active');
   }
-  // ENTER acts as TAB inside modal form fields
-  if(e.key==='Enter' && document.getElementById('modal-overlay').classList.contains('active')){
-    const focusable = Array.from(document.querySelectorAll(
-      '#modal-overlay input:not([type="hidden"]):not([type="date"]), #modal-overlay select, #modal-overlay button'
-    )).filter(el => !el.disabled && el.offsetParent !== null);
-    const idx = focusable.indexOf(document.activeElement);
-    if(idx !== -1 && idx < focusable.length - 1){
-      const next = focusable[idx+1];
-      // If next element is a button (save/cancel), allow default behaviour
-      if(next.tagName !== 'BUTTON'){
+  // ENTER avança de campo dentro do modal de processos (Tab segue a ordem natural da tela).
+  // Nas Observações, Shift+Enter insere quebra de linha. Do último campo, o foco vai para "Salvar Registro".
+  if(e.key==='Enter' && !e.ctrlKey && !e.altKey && !e.metaKey && document.getElementById('modal-overlay').classList.contains('active')){
+    const ov = document.getElementById('modal-overlay');
+    const alvo = e.target;
+    if(alvo && ov.contains(alvo) && alvo.tagName !== 'BUTTON' && !(alvo.tagName === 'TEXTAREA' && e.shiftKey)){
+      const campos = Array.from(ov.querySelectorAll('input:not([type="hidden"]), textarea, select'))
+        .filter(el => !el.disabled && el.offsetParent !== null);
+      const idx = campos.indexOf(alvo);
+      if(idx !== -1){
         e.preventDefault();
-        next.focus();
+        const prox = campos[idx+1] || ov.querySelector('.btn-save');
+        if(prox){
+          prox.focus();
+          if(prox.tagName === 'INPUT' && prox.type !== 'date' && typeof prox.select === 'function') prox.select();
+        }
       }
     }
   }
