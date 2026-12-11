@@ -3809,17 +3809,67 @@ table.cq-tabela td.cq-tabela-cel-sel, table.cq-tabela th.cq-tabela-cel-sel{box-s
 
 
 <script>
-/* Carrega o worker do PDF.js via blob URL para funcionar em file://, Opera, Chrome e Firefox */
-(async () => {
-  try {
-    const resp = await fetch('https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js');
-    const blob = await resp.blob();
-    pdfjsLib.GlobalWorkerOptions.workerSrc = URL.createObjectURL(blob);
-  } catch(e) {
-    /* fallback: roda na thread principal se a CDN não estiver acessível */
-    pdfjsLib.GlobalWorkerOptions.workerSrc = '';
+/* ═══ PDF.js — carregamento resiliente ═══
+   A <script src=cdnjs…> do <head> pode falhar (rede instável, bloqueador, CDN fora do ar).
+   Quando isso acontecia, `pdfjsLib` ficava indefinido e qualquer leitura de PDF dava
+   "pdfjsLib is not defined". Agora todo uso passa por garantirPdfJs(), que confere a
+   biblioteca, tenta fontes alternativas (cdnjs → jsDelivr → unpkg) e configura o worker. */
+const PDFJS_BASES = [
+  'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/',
+  'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/',
+  'https://unpkg.com/pdfjs-dist@3.11.174/build/'
+];
+let _pdfjsPromise = null;
+function _carregarScriptExterno(src, timeoutMs) {
+  return new Promise(resolve => {
+    const el = document.createElement('script');
+    let fim = false;
+    const ok = v => { if (!fim) { fim = true; resolve(v); } };
+    el.src = src; el.async = true;
+    el.onload  = () => ok(true);
+    el.onerror = () => { el.remove(); ok(false); };
+    setTimeout(() => ok(false), timeoutMs || 20000);
+    document.head.appendChild(el);
+  });
+}
+async function _configurarWorkerPdf(baseOk) {
+  const ordem = [baseOk, ...PDFJS_BASES.filter(b => b !== baseOk)];
+  for (const b of ordem) {
+    try {
+      const resp = await fetch(b + 'pdf.worker.min.js');
+      if (!resp.ok) continue;
+      const blob = new Blob([await resp.blob()], { type: 'text/javascript' });
+      pdfjsLib.GlobalWorkerOptions.workerSrc = URL.createObjectURL(blob);
+      return;
+    } catch (e) { /* tenta a próxima fonte */ }
   }
-})();
+  /* Último recurso: URL direta (o PDF.js cai para o modo sem worker se precisar).
+     Obs.: workerSrc vazio NÃO funciona no PDF.js 3.x — lança erro. */
+  pdfjsLib.GlobalWorkerOptions.workerSrc = ordem[0] + 'pdf.worker.min.js';
+}
+function garantirPdfJs() {
+  if (_pdfjsPromise) return _pdfjsPromise;
+  _pdfjsPromise = (async () => {
+    let baseOk = PDFJS_BASES[0];
+    if (typeof pdfjsLib === 'undefined') {
+      baseOk = null;
+      for (const b of PDFJS_BASES) {
+        await _carregarScriptExterno(b + 'pdf.min.js');
+        if (typeof pdfjsLib !== 'undefined') { baseOk = b; break; }
+      }
+    }
+    if (typeof pdfjsLib === 'undefined') {
+      throw new Error('Não foi possível carregar a biblioteca de leitura de PDF (PDF.js). '
+        + 'Verifique a conexão com a internet e se algum bloqueador/firewall impede o acesso a '
+        + 'cdnjs.cloudflare.com, cdn.jsdelivr.net ou unpkg.com; depois recarregue a página (Ctrl+F5) e tente de novo.');
+    }
+    await _configurarWorkerPdf(baseOk);
+    return pdfjsLib;
+  })().catch(e => { _pdfjsPromise = null; throw e; });
+  return _pdfjsPromise;
+}
+/* pré-aquece em segundo plano (não bloqueia nem gera erro não tratado) */
+garantirPdfJs().catch(() => {});
 
 /* ─── ESTADO ─── */
 const S = {
@@ -4244,6 +4294,10 @@ function carregarCertidaoExistente(input) {
         document.getElementById('tela-ctc').style.display  = 'block';
         S.modoAlterar = true;
         S.contrib     = {};
+        /* limpa resíduos de uma certidão anterior carregada na mesma sessão */
+        S.files = []; S.pctFuturo = {}; S._m3AutoOriginal = null; S._hibridBProtegidos = null;
+        S._ref50_32 = null; S.exoneracaoManual = null;
+        ['f-destino','f-exoneracao'].forEach(id => { const el = document.getElementById(id); if (el) el.value = ''; });
 
         const certDiv = document.getElementById('certidao-editavel');
 
@@ -4262,13 +4316,19 @@ function carregarCertidaoExistente(input) {
            maior parte da tabela em branco. */
         setMsg('Lendo PDF…');
         const typedArray = new Uint8Array(e.target.result);
-        const pdf        = await pdfjsLib.getDocument({ data: typedArray }).promise;
+        const pdf        = await (await garantirPdfJs()).getDocument({ data: typedArray }).promise;
 
         let ocrText = '';
+        /* Posição (x,y,largura) de cada trecho de texto: é o que permite saber em qual
+           COLUNA/ANO cada valor da tabela realmente está, inclusive quando há células
+           vazias à esquerda (antes da admissão) ou à direita (após a exoneração). */
+        const paginasPos = [];
         for (let numPag = 1; numPag <= pdf.numPages; numPag++) {
           setMsg(`Lendo texto da página ${numPag}/${pdf.numPages}…`);
           const pagina  = await pdf.getPage(numPag);
           const content = await pagina.getTextContent();
+          paginasPos.push(content.items.filter(it => it.str && it.str.trim())
+            .map(it => ({ str: it.str.trim(), x: it.transform[4], y: it.transform[5], w: it.width || 0 })));
           /* Reconstrói as linhas respeitando a ordem visual: cada item de texto
              marcado com hasEOL indica o fim de uma linha do PDF. */
           let buffer = '';
@@ -4494,6 +4554,29 @@ function carregarCertidaoExistente(input) {
         const periodoM = txt.match(/PERIODO[^:]*?:\s*(\d{2}\/\d{2}\/\d{4})\s+A\s+(\d{2}\/\d{2}\/\d{4})/i)
                       || txt.match(/(\d{2}\/\d{2}\/\d{4})\s+A\s+(\d{2}\/\d{2}\/\d{4})/i);
 
+        /* ── Finalidade (pode quebrar em até 4 linhas, até o cabeçalho "MÊS / ANO:") ── */
+        let finalidade = '';
+        for (let i = 0; i < linhasTxt.length; i++) {
+          const mF = linhasTxt[i].match(/FINALIDADE\s*:?\s*(.*)$/i);
+          if (!mF) continue;
+          const partes = [mF[1].trim()];
+          for (let j = i + 1; j < linhasTxt.length && partes.length < 4; j++) {
+            const nx = linhasTxt[j].trim();
+            if (!nx) break;
+            if (/^M[ÊE]S\b/i.test(nx) || /AN[O0Q]\s*:?\s*\d{4}/i.test(nx) || /^VALOR/i.test(nx)) break;
+            partes.push(nx);
+          }
+          finalidade = partes.join(' ').replace(/\s+/g, ' ').trim();
+          break;
+        }
+
+        /* ── Diretor(a) do "Visto" (nome + matrícula) ── */
+        let diretorPDF = null;
+        {
+          const mD = txt.match(/Visto\s+do\(a\)\s+Diretor\(a\)\s*\n?\s*([^\n]*?)\s*\n?\s*Matr[íi]cula\s+([\d.\-]+)/i);
+          if (mD && mD[1].trim()) diretorPDF = { nome: mD[1].trim(), matricula: mD[2].trim() };
+        }
+
 
         /* ── 4. Parsear tabela de valores de contribuição ── */
         setMsg('Reconstruindo contribuições…');
@@ -4558,103 +4641,143 @@ function carregarCertidaoExistente(input) {
           S.contrib[a].dec13 = { desc:0, aliq:aliqHistorica(a,11), vc:0 };
         });
 
-        /* ── Parsear linhas da tabela ──
-           Cada página do PDF traz sua própria tabela, com seu próprio cabeçalho
-           "ANO: NNNN  ANO: NNNN  ..." acima das linhas de meses. O índice da coluna
-           (token) só corresponde ao ano correto DENTRO daquele bloco — não se pode
-           assumir que a 1ª coluna de toda e qualquer linha é sempre o 1º ano do
-           período (isso jogava os valores de 2014+ nas colunas de 2008-2013). */
-        let anosBlocoAtual = anos.slice(0, 6);  /* fallback antes do 1º cabeçalho encontrado */
+        /* ── Parsear a tabela de valores ── */
+        const _semAc = t => String(t).normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().trim();
+        const mesIniP = periodoM ? parseInt(periodoM[1].split('/')[1], 10) - 1 : 0;
 
-        linhas.forEach(linha => {
-          const norm = linha.replace(/\s+/g,' ').trim();
+        /* A célula (ano, mês) pertence ao período da certidão? (as fora do período são
+           células cinzas/vazias no PDF — não existe texto nelas) */
+        function celulaNoPeriodo(ano, mi, isDec13) {
+          if (!periodoM) return true;
+          if (ano < anoIniP || ano > anoFimP) return false;
+          if (isDec13) return !(ano === anoFimP && mesFimP < 11);
+          if (ano === anoIniP && mi < mesIniP) return false;
+          if (ano === anoFimP && mi > mesFimP) return false;
+          return true;
+        }
 
-          /* Cabeçalho de bloco de anos (ex.: "ANO: 2008 ANO: 2009 ANO: 2010 ...") */
-          if (/AN[O0Q]/i.test(norm)) {
-            const anosDetectados = [...norm.matchAll(/(\d{4})/g)]
-              .map(m => parseInt(m[1], 10))
-              .filter(a => a >= 1990 && a <= 2035);
-            if (anosDetectados.length >= 1) {
-              anosBlocoAtual = anosDetectados;
-              return;  /* linha de cabeçalho — não contém valores de mês */
-            }
+        /* Rótulo da linha → {mesKey,isDec13,mi}. exato=true exige o rótulo inteiro. */
+        function identificarLinha(rotulo, exato) {
+          const sem = _semAc(rotulo);
+          if (/^decimo\b/.test(sem)) return { mesKey: null, isDec13: true, mi: 11 };
+          for (const [prefixo, key] of MESES_PREFIXO) {
+            const bate = exato ? (sem === prefixo) : new RegExp('^' + prefixo + '(\\s|$)').test(sem);
+            if (bate) return { mesKey: key, isDec13: false, mi: mkAnos.indexOf(key) };
           }
+          return null;
+        }
 
-          /* Normalizar: remover acentos, lowercase */
-          const semAcento = norm.normalize('NFD')
-                               .replace(/[\u0300-\u036f]/g,'')
-                               .replace(/c\u0327/gi,'c')   /* ç → c */
-                               .toLowerCase();
+        /* Grava um valor lido da certidão (VALOR = base de contribuição) */
+        function aplicarToken(ano, tok, mesKey, isDec13, miLocal) {
+          if (!anos.includes(ano)) return;          /* ano fora do período da certidão */
+          const vc = parseVC(tok);
+          if (vc === 0) return;                      /* zero ou traço → pular */
+          /* Novembro/2017: alíquota mudou de 11% para 14% no meio do mês; o valor da CTC já
+             é o total consolidado → vai direto para a linha "Novembro" agregada. */
+          if (!isDec13 && ano === 2017 && mesKey === 'nov') {
+            S.contrib[ano].nov = { desc: 0, aliq: null, vc, _fromCTC: true };
+            return;
+          }
+          /* sem alíquota conhecida (ex.: ano futuro sem % cadastrado) usa 14%, igual ao
+             restante do sistema — antes o valor era descartado silenciosamente */
+          const aliq = aliqHistorica(ano, miLocal) || 14;
+          const desc = parseFloat(((vc * aliq) / 100).toFixed(2));
+          if (isDec13) S.contrib[ano].dec13 = { desc, aliq, vc };
+          else         S.contrib[ano][mesKey] = { desc, aliq, vc };
+        }
 
-          let mesKey  = null;
-          let isDec13 = false;
-          let nomeLen = 0;  /* caracteres a pular no início da linha */
-
-          /* Décimo Terceiro */
-          if (/^d[eé]c[iì]mo/i.test(semAcento)) {
-            isDec13 = true;
-            /* pular "Décimo Terceiro" = ~15 chars */
-            nomeLen = norm.search(/[-\d]/);
-            if (nomeLen < 0) nomeLen = 16;
-          } else {
-            /* Identificar mês pelo prefixo sem acento */
-            for (const [prefixo, key] of MESES_PREFIXO) {
-              if (semAcento.startsWith(prefixo)) {
-                mesKey  = key;
-                nomeLen = prefixo.length;
-                break;
+        /* ── Leitura POSICIONAL (preferencial): usa as coordenadas X de cada valor e do
+           cabeçalho "ANO: NNNN" para descobrir a coluna exata. Devolve null se algo
+           não bater (aí cai para a leitura por texto, abaixo). ── */
+        function lerTabelaPosicional(paginas) {
+          const linhasOut = [];
+          let numerico = 0;
+          for (const itens of paginas) {
+            const ord = [...itens].sort((a, b) => (b.y - a.y) || (a.x - b.x));
+            const rows = [];
+            ord.forEach(it => {
+              const r = rows.find(r => Math.abs(r.y - it.y) <= 3);
+              if (r) r.itens.push(it); else rows.push({ y: it.y, itens: [it] });
+            });
+            rows.sort((a, b) => b.y - a.y);
+            let cols = null;
+            for (const r of rows) {
+              r.itens.sort((a, b) => a.x - b.x);
+              /* cabeçalho de anos */
+              const hdr = [];
+              for (let k = 0; k < r.itens.length; k++) {
+                const it = r.itens[k];
+                let m = it.str.match(/^AN[O0Q]\s*:?\s*((?:19|20)\d{2})$/i);
+                if (m) { hdr.push({ ano: +m[1], xc: it.x + it.w / 2 }); continue; }
+                if (/^AN[O0Q]\s*:?$/i.test(it.str) && r.itens[k + 1] && /^(?:19|20)\d{2}$/.test(r.itens[k + 1].str)) {
+                  const n2 = r.itens[k + 1];
+                  hdr.push({ ano: +n2.str, xc: (it.x + n2.x + n2.w) / 2 }); k++;
+                }
               }
+              if (hdr.length) { cols = hdr; continue; }
+              if (!cols) continue;
+              const info = identificarLinha(r.itens[0].str, true);
+              if (!info) continue;
+              const celulas = [];
+              const usadas = new Set();
+              for (const v of r.itens.slice(1)) {
+                if (/\s/.test(v.str)) return null;                 /* vários valores colados num trecho */
+                if (!/^[-–—]+$/.test(v.str) && parseVC(v.str) === 0 && !/^0+,0+$/.test(v.str)) continue; /* ruído */
+                const xc = v.x + v.w / 2;
+                let melhor = 0;
+                cols.forEach((c, ci) => { if (Math.abs(xc - c.xc) < Math.abs(xc - cols[melhor].xc)) melhor = ci; });
+                if (usadas.has(melhor)) return null;               /* dois valores na mesma coluna */
+                usadas.add(melhor);
+                celulas.push({ ano: cols[melhor].ano, tok: v.str });
+                if (parseVC(v.str) > 0) numerico++;
+              }
+              linhasOut.push({ ...info, celulas });
             }
-            /* Fallback: "Marco" sem cedilha mas com 'c' */
-            if (!mesKey && semAcento.startsWith('mar')) { mesKey = 'mar'; nomeLen = 5; }
           }
+          return numerico >= 3 ? linhasOut : null;
+        }
 
-          if (!mesKey && !isDec13) return;
+        let tabPos = null;
+        try { tabPos = lerTabelaPosicional(paginasPos); } catch (e) { console.warn('[PDF] leitura posicional falhou:', e); }
 
-          /* Extrair a parte numérica (após o nome do mês) */
-          const parteNum = norm.slice(nomeLen).trim();
-          /* Tokenizar por espaços; cada token é um valor ou '-' */
-          const tokens = parteNum.split(/\s+/).filter(t => t.length > 0);
-
-          const miLocal = isDec13 ? 11 : mkAnos.indexOf(mesKey);
-
-          /* Quando a linha tem MENOS valores do que colunas de anos no bloco
-             (ex.: servidor admitido no meio do 1º ano da tabela, então
-             Janeiro-Agosto daquele ano não têm valor), os valores presentes
-             correspondem sempre aos anos MAIS RECENTES do bloco — o(s) ano(s)
-             sem valor ficam à ESQUERDA (mais antigos), nunca à direita.
-             Por isso o deslocamento (offset) é aplicado a partir do fim. */
-          const offset = anosBlocoAtual.length - tokens.length;
-
-          tokens.forEach((tok, i) => {
-            const idx = offset + i;
-            if (idx < 0 || idx >= anosBlocoAtual.length) return;
-            const ano = anosBlocoAtual[idx];
-            if (!anos.includes(ano)) return;  /* ano fora do período da certidão */
-            const vc  = parseVC(tok);
-            if (vc === 0) return;  /* zero ou traço → pular */
-
-            /* Novembro/2017: a alíquota mudou de 11% para 14% no meio do mês
-               (13 dias a 11% + 17 dias a 14%). O valor da CTC é o total do
-               mês já consolidado, sem essa quebra — por instrução do usuário,
-               vai direto para a linha "Novembro" agregada, sem mexer nas
-               linhas "Novembro (13 dias)"/"Novembro (17 dias)". */
-            if (!isDec13 && ano === 2017 && mesKey === 'nov') {
-              S.contrib[ano].nov = { desc: 0, aliq: null, vc, _fromCTC: true };
-              return;
+        if (tabPos) {
+          console.log('[PDF] tabela lida por posição das colunas (' + tabPos.length + ' linhas)');
+          tabPos.forEach(r => r.celulas.forEach(c => aplicarToken(c.ano, c.tok, r.mesKey, r.isDec13, r.mi)));
+        } else {
+          /* ── Leitura por TEXTO (OCR / PDFs sem coordenadas utilizáveis) ──
+             O índice da coluna só vale DENTRO do bloco de anos do cabeçalho "ANO: NNNN". */
+          console.log('[PDF] tabela lida por texto (sem posições)');
+          let anosBlocoAtual = anos.slice(0, 7);  /* fallback antes do 1º cabeçalho (7 anos por bloco) */
+          linhas.forEach(linha => {
+            const norm = linha.replace(/\s+/g, ' ').trim();
+            if (/\bAN[O0Q]\s*:?\s*(?:19|20)\d{2}/i.test(norm)) {
+              const anosDetectados = [...norm.matchAll(/((?:19|20)\d{2})/g)]
+                .map(m => parseInt(m[1], 10)).filter(a => a >= 1900 && a <= 2100);
+              if (anosDetectados.length >= 1) { anosBlocoAtual = anosDetectados; return; }
             }
-
-            const aliq = aliqHistorica(ano, miLocal);
-            if (!aliq) return;
-            const desc = parseFloat(((vc * aliq) / 100).toFixed(2));
-
-            if (isDec13) {
-              S.contrib[ano].dec13 = { desc, aliq, vc };
+            let info = null, nomeLen = 0;
+            const sem = _semAc(norm);
+            if (/^decimo\b/.test(sem)) {
+              info = { mesKey: null, isDec13: true, mi: 11 };
+              nomeLen = norm.search(/[-–—\d]/); if (nomeLen < 0) nomeLen = 16;
             } else {
-              S.contrib[ano][mesKey] = { desc, aliq, vc };
+              info = identificarLinha(norm, false);
+              if (info) nomeLen = MESES_PREFIXO.find(([, k]) => k === info.mesKey)[0].length;
             }
+            if (!info) return;
+            const tokens = norm.slice(nomeLen).trim().split(/\s+/).filter(t => t.length > 0);
+            /* Linha com MENOS valores que colunas: há células vazias. Elas ficam à esquerda
+               (antes da admissão) OU à direita (após a exoneração) — descobre-se pelo período. */
+            let colunas = anosBlocoAtual;
+            if (tokens.length < anosBlocoAtual.length) {
+              const validas = anosBlocoAtual.filter(a => celulaNoPeriodo(a, info.mi, info.isDec13));
+              colunas = (validas.length === tokens.length)
+                ? validas
+                : anosBlocoAtual.slice(anosBlocoAtual.length - tokens.length);
+            }
+            tokens.forEach((tok, i) => { if (i < colunas.length) aplicarToken(colunas[i], tok, info.mesKey, info.isDec13, info.mi); });
           });
-        });
+        }
 
         /* ── 5. Aplicar proporcional do mês final ── */
         if (periodoM && diaFimP > 0) {
@@ -4689,7 +4812,8 @@ function carregarCertidaoExistente(input) {
 
         /* ── 6. Preencher S.dados e campos Etapa 3 ── */
         S.dados = { nome, matricula: mat.replace(/\D/g,''), cpf, pis, nascimento: nasc,
-                    mae, cargo, admissao, demissao: exoneracao, ctc };
+                    mae, cargo, admissao, demissao: exoneracao, ctc, finalidade };
+        S._diretorPDF = diretorPDF;   /* sugestão para o modal "Diretor(a) Responsável" */
 
         console.log('[PDF-OCR] cargo:', JSON.stringify(cargo));
         console.log('[PDF-OCR] ctc:  ', JSON.stringify(ctc));
@@ -4711,6 +4835,7 @@ function carregarCertidaoExistente(input) {
         setF('f-mae',   mae);
         setF('f-cargo', cargo);
         setF('f-ctc',   ctc);
+        setF('f-destino', finalidade);
 
         if (periodoM) {
           const toISO = str => str.split('/').reverse().join('-');
@@ -4719,6 +4844,14 @@ function carregarCertidaoExistente(input) {
           setF('f-ini', toISO(periodoM[1]));
           setF('f-fim', toISO(periodoM[2]));
           verificarPeriodo();
+          /* período híbrido (antes e depois de fev/1997): reconstrói os meses protegidos do bloco B */
+          if (S.situacaoA && S.situacaoB) {
+            S._hibridBProtegidos = [];
+            for (let i = 0; i < 6; i++) {
+              const mi = (1 + i) % 12, ai = 1997 + Math.floor((1 + i) / 12);
+              S._hibridBProtegidos.push({ ano: ai, mesKey: MESES_KEY[mi] });
+            }
+          }
         }
 
         /* ── 7. Remover overlay e ir para Etapa 3 ── */
@@ -4736,6 +4869,10 @@ function carregarCertidaoExistente(input) {
         if (ovr2) ovr2.remove();
         erroEl.innerHTML = `<div class="alert alert-err">❌ Erro ao ler o PDF: ${err.message}</div>`;
         erroEl.style.display='block'; input.value='';
+        /* volta ao menu e reabre o submenu para a mensagem ficar visível */
+        document.getElementById('tela-ctc').style.display  = 'none';
+        document.getElementById('tela-menu').style.display = 'flex';
+        document.getElementById('submenu-ctc').classList.add('open');
       }
     };
     reader.readAsArrayBuffer(file);
@@ -4799,6 +4936,11 @@ function carregarCertidaoExistente(input) {
         const exoEl = document.getElementById('f-exoneracao');
         if (exoEl) exoEl.value = /^\d{4}-\d{2}-\d{2}$/.test(state.exoneracao) ? state.exoneracao : '';
       }
+
+      /* Finalidade e diretor(a) gravados no arquivo (arquivos antigos não os têm) */
+      const fEl = document.getElementById('f-destino');
+      if (fEl) fEl.value = state.finalidade || '';
+      S._diretorPDF = state.diretor || null;
 
       /* Atualizar período sem reinicializar contrib */
       verificarPeriodo();
@@ -5019,7 +5161,7 @@ function renderFileListDec13() {
 /* ═══ EXTRAÇÃO DE TEXTO PDF ═══ */
 /* Retorna array de páginas; cada página é { text: string, linhasCoord: [{y, items:[{str,x}]}] } */
 async function extractText(file) {
-  const pdf = await pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise;
+  const pdf = await (await garantirPdfJs()).getDocument({ data: await file.arrayBuffer() }).promise;
   const pages = [];
   for (let p = 1; p <= pdf.numPages; p++) {
     const pg   = await pdf.getPage(p);
@@ -5536,7 +5678,11 @@ let _diretorResolve = null;
 function confirmarDiretor() {
   return new Promise(resolve => {
     _diretorResolve = resolve;
-    const cfg = obterConfigDiretor();
+    let cfg = obterConfigDiretor();
+    /* Ao alterar uma certidão existente, sugere o(a) diretor(a) que consta nela */
+    if (S.modoAlterar && S._diretorPDF && S._diretorPDF.nome) {
+      cfg = { nome: S._diretorPDF.nome, matricula: S._diretorPDF.matricula || cfg.matricula };
+    }
     document.getElementById('modal-diretor-nome').value      = cfg.nome;
     document.getElementById('modal-diretor-matricula').value = cfg.matricula;
     document.getElementById('modal-diretor').classList.add('open');
@@ -7212,7 +7358,9 @@ function imprimirNormal() {
     periodoIni: S.periodoIni ? S.periodoIni.toISOString() : null,
     periodoFim: S.periodoFim ? S.periodoFim.toISOString() : null,
     admissao:   S.dados.admissao || '',
-    exoneracao: getExoneracaoManual() || S.dados.demissao || ''
+    exoneracao: getExoneracaoManual() || S.dados.demissao || '',
+    finalidade: (document.getElementById('f-destino')?.value || '').trim(),
+    diretor:    S._diretorPDF || null
   };
   const jsonId = '__pmdc_state__';
   let stateDiv = document.getElementById(jsonId);
@@ -7276,7 +7424,9 @@ function salvarPDF() {
     periodoIni: S.periodoIni ? S.periodoIni.toISOString() : null,
     periodoFim: S.periodoFim ? S.periodoFim.toISOString() : null,
     admissao:   S.dados.admissao || '',
-    exoneracao: getExoneracaoManual() || S.dados.demissao || ''
+    exoneracao: getExoneracaoManual() || S.dados.demissao || '',
+    finalidade: (document.getElementById('f-destino')?.value || '').trim(),
+    diretor:    S._diretorPDF || null
   };
   const jsonId = '__pmdc_state__';
   let stateDiv = document.getElementById(jsonId);
@@ -7624,7 +7774,9 @@ function exportarXLS() {
     periodoIni: S.periodoIni ? S.periodoIni.toISOString() : null,
     periodoFim: S.periodoFim ? S.periodoFim.toISOString() : null,
     admissao:   S.dados.admissao || '',
-    exoneracao: getExoneracaoManual() || S.dados.demissao || ''
+    exoneracao: getExoneracaoManual() || S.dados.demissao || '',
+    finalidade: (document.getElementById('f-destino')?.value || '').trim(),
+    diretor:    S._diretorPDF || null
   };
   wsState['A1'] = {v:'PMDC_STATE_JSON',t:'s',s:{font:{bold:true}}};
   wsState['A2'] = {v: JSON.stringify(stateObj), t:'s'};
@@ -12810,7 +12962,7 @@ async function trienioLerPDF(file, tipo) {
 
   try {
     const arrayBuffer = await file.arrayBuffer();
-    const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+    const pdf = await (await garantirPdfJs()).getDocument({ data: arrayBuffer }).promise;
     const msgs = [];
     let encontrados = 0;
 
@@ -13531,7 +13683,7 @@ function trienioCarregarExistente(input) {
       trienioFecharSubmenu();
       setMsg('Carregando PDF…');
       const typedArray = new Uint8Array(e.target.result);
-      const pdf = await pdfjsLib.getDocument({ data: typedArray }).promise;
+      const pdf = await (await garantirPdfJs()).getDocument({ data: typedArray }).promise;
 
       // ── Extrair texto nativo via pdfjs com posicionamento X/Y ──
       // Retorna array de linhas, cada linha com array de células {x, text}
